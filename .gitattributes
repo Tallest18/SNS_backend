@@ -1,0 +1,4 @@
+# Keep LF line endings everywhere (Prettier checks them, and Prisma checksums migration files).
+* text=auto eol=lf
+*.png binary
+*.jpg binary

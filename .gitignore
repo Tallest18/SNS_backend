@@ -1,0 +1,26 @@
+# Dependencies (npm install)
+node_modules/
+
+# Build output and the generated Prisma client (rebuilt by `npm run build` / postinstall)
+dist/
+src/generated/
+*.tsbuildinfo
+
+# Settings: never commit secrets. Only the documented template is tracked.
+.env
+.env.*
+!.env.example
+
+# Local database data (npm run db:local)
+.local-db/
+
+# Test output and logs
+coverage/
+*.log
+npm-debug.log*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*

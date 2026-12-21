@@ -1,0 +1,1459 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// SNS (Sugar & Secrets) data model
+//
+// Conventions (see DECISIONS.md):
+//  - IDs are random UUIDv4: unguessable, safe to put in URLs (IDOR defence-in-depth).
+//  - Money is an integer number of KOBO (₦1 = 100 kobo). Columns end in `Kobo`. Never floats.
+//  - DateTimes are stored in UTC. The UI displays them in Africa/Lagos.
+//  - Phone numbers are E.164 (+2348031234567). Emails are lower-cased.
+//  - Append-only tables (AuditLog, SecurityEvent, ConsentRecord, PointsTransaction, CheckIn,
+//    TicketTransfer, AnalyticsEvent) have createdAt only: rows are never updated.
+//  - Database-level CHECK constraints and the audit-log write guard live in the
+//    `integrity_guards` migration (Prisma can't express them in this file).
+// ─────────────────────────────────────────────────────────────────────────────
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─────────────────────────── Enums ───────────────────────────
+
+enum Role {
+  OWNER
+  ADMIN
+  DOOR_STAFF
+  PROMOTER
+}
+
+enum UserStatus {
+  INVITED
+  ACTIVE
+  DISABLED
+}
+
+enum SessionSubject {
+  USER
+  CONTACT
+}
+
+enum MessageChannel {
+  WHATSAPP
+  SMS
+  EMAIL
+}
+
+enum ContactSource {
+  CHECKOUT
+  WAITLIST
+  IMPORT
+  PARTNER_FORM
+  SUBSCRIBE
+  REFERRAL
+  OTP_LOGIN
+  MANUAL
+  SEED
+}
+
+enum ConsentPurpose {
+  MARKETING
+}
+
+enum EventStatus {
+  DRAFT
+  PUBLISHED
+  SOLD_OUT
+  PAST
+  CANCELLED
+}
+
+enum VenueRevealMode {
+  PUBLIC
+  AFTER_PURCHASE
+  HOURS_BEFORE
+}
+
+enum FeeBearer {
+  BUYER
+  HOST
+}
+
+enum TierType {
+  EARLY_BIRD
+  REGULAR
+  VIP
+  TABLE
+  GROUP_BUNDLE
+}
+
+enum TierVisibility {
+  PUBLIC
+  HIDDEN
+  CODE_UNLOCK
+}
+
+enum ReservationStatus {
+  ACTIVE
+  CONVERTED
+  RELEASED
+  EXPIRED
+}
+
+enum OrderStatus {
+  PENDING
+  PAID
+  FLAGGED
+  CANCELLED
+  EXPIRED
+  REFUNDED
+  PARTIALLY_REFUNDED
+}
+
+enum TicketStatus {
+  VALID
+  CHECKED_IN
+  VOID
+  REFUNDED
+}
+
+enum PaymentProvider {
+  PAYSTACK
+  FLUTTERWAVE
+  MANUAL_OVERRIDE
+  COMP
+}
+
+enum PaymentStatus {
+  INITIALIZED
+  SUCCESS
+  FAILED
+  ABANDONED
+  REVERSED
+  REFUNDED
+}
+
+enum RefundStatus {
+  PENDING
+  PROCESSED
+  FAILED
+}
+
+enum WebhookStatus {
+  RECEIVED
+  PROCESSED
+  IGNORED
+  FAILED
+  REJECTED
+}
+
+enum DiscountType {
+  PERCENT
+  FIXED
+}
+
+enum ReferralOwnerType {
+  CONTACT
+  PROMOTER
+}
+
+enum ReferralAttributionStatus {
+  PENDING
+  PAID
+  CONFIRMED
+  REJECTED
+  FLAGGED
+}
+
+enum RewardType {
+  TICKET_REFUND
+  DRINK_VOUCHER
+  POINTS
+  COMMISSION
+}
+
+enum RewardStatus {
+  PENDING_REVIEW
+  APPROVED
+  PAID
+  REJECTED
+}
+
+enum CheckInResult {
+  VALID
+  ALREADY_USED
+  INVALID_SIGNATURE
+  WRONG_EVENT
+  VOID
+  NOT_FOUND
+  STALE_TOKEN
+}
+
+enum WaitlistStatus {
+  WAITING
+  NOTIFIED
+  CONVERTED
+  REMOVED
+}
+
+enum PhotoTagSource {
+  SELF
+  ADMIN
+}
+
+enum RequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  COMPLETED
+}
+
+enum TestimonialStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum PointsReason {
+  TICKET_PURCHASE
+  CHECK_IN
+  REFERRAL
+  FEEDBACK
+  ADJUSTMENT
+  REVERSAL
+}
+
+enum TemplateCategory {
+  MARKETING
+  UTILITY
+  AUTHENTICATION
+}
+
+enum BroadcastStatus {
+  DRAFT
+  SCHEDULED
+  SENDING
+  SENT
+  CANCELLED
+  FAILED
+}
+
+enum MessagePurpose {
+  OTP
+  TICKET
+  REMINDER
+  BROADCAST
+  HOST_ALERT
+  TRANSACTIONAL
+}
+
+enum MessageStatus {
+  QUEUED
+  SENT
+  DELIVERED
+  READ
+  CLICKED
+  FAILED
+}
+
+enum PartnerEnquiryKind {
+  BRAND_PARTNERSHIP
+  SPONSORSHIP
+  PRIVATE_EVENT
+  OTHER
+}
+
+enum EnquiryStatus {
+  NEW
+  IN_PROGRESS
+  CLOSED
+}
+
+enum AnalyticsEventType {
+  PAGE_VIEW
+  REFERRAL_CLICK
+  CHECKOUT_STARTED
+  ORDER_PAID
+  SHARE_CARD_GENERATED
+  SHARE_CLICKED
+  WAITLIST_JOINED
+}
+
+enum TrafficSource {
+  WHATSAPP
+  INSTAGRAM
+  X
+  FACEBOOK
+  TIKTOK
+  EMAIL
+  REFERRAL
+  DIRECT
+  OTHER
+}
+
+enum ActorType {
+  USER
+  CONTACT
+  SYSTEM
+}
+
+enum SecuritySeverity {
+  INFO
+  WARN
+  CRITICAL
+}
+
+// ─────────────────────── Staff, auth & sessions ───────────────────────
+
+/// Staff accounts: Owner (the host), Admin, Door staff, Promoter.
+model User {
+  id                String     @id @default(uuid())
+  email             String     @unique
+  name              String
+  phone             String?
+  role              Role
+  status            UserStatus @default(INVITED)
+  /// argon2id hash. Null until the staff invite has been accepted.
+  passwordHash      String?
+  /// SHA-256 of the single-use invite token (the token itself is never stored).
+  inviteTokenHash   String?    @unique
+  inviteExpiresAt   DateTime?
+  failedLoginCount  Int        @default(0)
+  lockedUntil       DateTime?
+  lastLoginAt       DateTime?
+  passwordChangedAt DateTime?
+  /// TOTP secret, AES-256-GCM encrypted with DATA_ENCRYPTION_KEY.
+  totpSecretEnc     String?
+  totpEnabledAt     DateTime?
+  /// Last accepted TOTP time-step: a code can never be used twice.
+  totpLastUsedStep  Int?
+  createdAt         DateTime   @default(now())
+  updatedAt         DateTime   @updatedAt
+
+  recoveryCodes    RecoveryCode[]
+  sessions         Session[]
+  devices          UserDevice[]
+  promoter         Promoter?
+  eventAssignments EventStaff[]
+  checkIns         CheckIn[]
+  ticketsCheckedIn Ticket[]       @relation("TicketCheckedInBy")
+}
+
+/// One-time 2FA recovery codes (hashed).
+model RecoveryCode {
+  id        String    @id @default(uuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  codeHash  String    @unique
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@index([userId])
+}
+
+/// A login on one device, for staff (User) or attendees (Contact).
+/// Access tokens carry the session id, so revoking a session cuts access immediately.
+model Session {
+  id            String         @id @default(uuid())
+  subjectType   SessionSubject
+  userId        String?
+  user          User?          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  contactId     String?
+  contact       Contact?       @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  deviceId      String?
+  ip            String?
+  userAgent     String?
+  mfaVerifiedAt DateTime?
+  lastUsedAt    DateTime       @default(now())
+  expiresAt     DateTime
+  revokedAt     DateTime?
+  revokedReason String?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  refreshTokens RefreshToken[]
+
+  @@index([userId])
+  @@index([contactId])
+}
+
+/// Rotating refresh tokens. Presenting an already-used token means it was stolen:
+/// every session of that user is revoked (reuse detection).
+model RefreshToken {
+  id        String    @id @default(uuid())
+  sessionId String
+  session   Session   @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@index([sessionId])
+}
+
+/// Devices a staff member has logged in from (for "new device" alerts and scanner registration).
+model UserDevice {
+  id                  String    @id @default(uuid())
+  userId              String
+  user                User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// SHA-256 of the random device cookie.
+  deviceHash          String
+  label               String?
+  userAgent           String?
+  firstIp             String?
+  lastIp              String?
+  scannerRegisteredAt DateTime?
+  firstSeenAt         DateTime  @default(now())
+  lastSeenAt          DateTime  @default(now())
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  @@unique([userId, deviceHash])
+}
+
+/// Attendee one-time passwords (WhatsApp / SMS / email login).
+model OtpChallenge {
+  id              String         @id @default(uuid())
+  channel         MessageChannel
+  /// HMAC of the phone number or email: we never need the raw value here.
+  destinationHash String
+  /// HMAC(OTP_PEPPER, challengeId:code). The code itself is never stored.
+  codeHash        String
+  attempts        Int            @default(0)
+  maxAttempts     Int            @default(5)
+  expiresAt       DateTime
+  consumedAt      DateTime?
+  lockedAt        DateTime?
+  ip              String?
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  @@index([destinationHash, createdAt])
+}
+
+// ─────────────────────── Audience (attendees) ───────────────────────
+
+/// Every buyer, waitlister and subscriber. Deduplicated by WhatsApp number, then email.
+model Contact {
+  id                String        @id @default(uuid())
+  phone             String?       @unique
+  email             String?       @unique
+  firstName         String?
+  lastName          String?
+  instagramHandle   String?
+  source            ContactSource @default(MANUAL)
+  tags              String[]      @default([])
+  notes             String?
+  lastAttendedAt    DateTime?
+  /// Current marketing consent per channel. Never written by the app: a database trigger copies the
+  /// newest ConsentRecord here, so segments can filter on it. ConsentRecord stays the evidence.
+  marketingWhatsapp Boolean       @default(false)
+  marketingEmail    Boolean       @default(false)
+  marketingSms      Boolean       @default(false)
+  /// Set for chargebacks / referral abuse; reviewed by the host.
+  flaggedAt         DateTime?
+  flaggedReason     String?
+  /// Set when an NDPA data deletion request has been completed (PII wiped).
+  anonymisedAt      DateTime?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  sessions             Session[]
+  consents             ConsentRecord[]
+  deletionRequests     DataDeletionRequest[]
+  orders               Order[]
+  ticketsHeld          Ticket[]
+  waitlistEntries      WaitlistEntry[]
+  referralCodes        ReferralCode[]
+  referralRewards      ReferralReward[]
+  promoRedemptions     PromoRedemption[]
+  photoTags            PhotoTag[]
+  photoRemovalRequests PhotoRemovalRequest[]
+  testimonials         Testimonial[]
+  loyaltyAccount       LoyaltyAccount?
+  messageLogs          MessageLog[]
+
+  @@index([createdAt])
+  @@index([lastAttendedAt])
+}
+
+/// Marketing consent history (NDPA 2023). Append-only: the latest row per channel wins.
+model ConsentRecord {
+  id        String         @id @default(uuid())
+  contactId String
+  contact   Contact        @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  channel   MessageChannel
+  purpose   ConsentPurpose @default(MARKETING)
+  granted   Boolean
+  /// Where it came from: "checkout", "waitlist", "csv-import", "whatsapp-stop", "unsubscribe-link"...
+  source    String
+  /// The exact checkbox wording shown when consent was given.
+  wording   String?
+  ip        String?
+  createdAt DateTime       @default(now())
+
+  @@index([contactId, channel, createdAt])
+}
+
+/// Numbers and emails that must not get marketing even though no contact holds them any more: people
+/// whose data was deleted, or who sent STOP before we knew them. Only a peppered hash is kept.
+model SuppressedDestination {
+  hash      String   @id
+  /// "data-deletion", "whatsapp-stop", "email-bounce"...
+  reason    String
+  createdAt DateTime @default(now())
+}
+
+model DataDeletionRequest {
+  id           String         @id @default(uuid())
+  contactId    String?
+  contact      Contact?       @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  channel      MessageChannel
+  status       RequestStatus  @default(PENDING)
+  reason       String?
+  resolvedById String?
+  resolvedAt   DateTime?
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+
+  @@index([status, createdAt])
+  @@index([contactId])
+}
+
+// ─────────────────────── Events & tickets ───────────────────────
+
+/// A party series, e.g. "SNS". Each Event is an edition of a series.
+model EventSeries {
+  id          String   @id @default(uuid())
+  slug        String   @unique
+  name        String
+  description String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  events Event[]
+}
+
+model Venue {
+  id        String   @id @default(uuid())
+  name      String
+  /// Full address. Only shown according to Event.venueRevealMode.
+  address   String
+  /// Public hint shown before reveal, e.g. "Lekki Phase 1".
+  area      String?
+  city      String   @default("Lagos")
+  mapUrl    String?
+  notes     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  events Event[]
+}
+
+/// One edition of a series, e.g. "SNS Wet & Wild" (edition 2.0).
+model Event {
+  id                     String          @id @default(uuid())
+  seriesId               String
+  series                 EventSeries     @relation(fields: [seriesId], references: [id])
+  slug                   String          @unique
+  title                  String
+  /// Display label, e.g. "2.0".
+  editionLabel           String
+  /// Sort key for editions (1, 2, 3...).
+  editionSort            Int
+  theme                  String?
+  tagline                String?
+  description            String?
+  /// Flyer image (usually square 1:1 or portrait 4:5). Shown at its own aspect ratio, never cropped.
+  flyerUrl               String?
+  flyerAlt               String?
+  flyerWidth             Int?
+  flyerHeight            Int?
+  /// Cloudinary public id when the flyer was uploaded through the admin.
+  flyerPublicId          String?
+  status                 EventStatus     @default(DRAFT)
+  startsAt               DateTime
+  endsAt                 DateTime?
+  doorsOpenAt            DateTime?
+  timezone               String          @default("Africa/Lagos")
+  venueId                String?
+  venue                  Venue?          @relation(fields: [venueId], references: [id])
+  venueRevealMode        VenueRevealMode @default(AFTER_PURCHASE)
+  venueRevealHoursBefore Int?
+  minAge                 Int             @default(18)
+  dressCode              String?
+  whatToBring            String[]        @default([])
+  /// [{ "name": "DJ Splash", "role": "DJ" }]
+  lineup                 Json            @default("[]")
+  /// [{ "question": "...", "answer": "..." }]
+  faqs                   Json            @default("[]")
+  maxTicketsPerBuyer     Int             @default(10)
+  /// Null = use the global fee setting.
+  feeBearer              FeeBearer?
+  transferCutoffHours    Int             @default(24)
+  compTicketLimit        Int             @default(20)
+  waitlistEnabled        Boolean         @default(true)
+  /// Referral reward for this party: { enabled, friendsNeeded, reward, label }.
+  /// Null = the site-wide rule (Setting "referral").
+  referralRule           Json?
+  /// Kill switch: pauses all sales instantly.
+  salesPaused            Boolean         @default(false)
+  salesPausedAt          DateTime?
+  salesPausedReason      String?
+  publishedAt            DateTime?
+  createdAt              DateTime        @default(now())
+  updatedAt              DateTime        @updatedAt
+
+  tiers                TicketTier[]
+  orders               Order[]
+  tickets              Ticket[]
+  checkIns             CheckIn[]
+  staff                EventStaff[]
+  promoCodes           PromoCode[]
+  referralCodes        ReferralCode[]
+  referralAttributions ReferralAttribution[]
+  referralRewards      ReferralReward[]
+  waitlistEntries      WaitlistEntry[]
+  gallery              GalleryAlbum?
+  testimonials         Testimonial[]
+  analyticsEvents      AnalyticsEvent[]
+  broadcasts           Broadcast[]
+
+  @@index([seriesId, editionSort])
+  @@index([status, startsAt])
+}
+
+/// Door staff assigned to an event (they can only scan for assigned events).
+model EventStaff {
+  id           String   @id @default(uuid())
+  eventId      String
+  event        Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  assignedById String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@unique([eventId, userId])
+}
+
+/// A ticket tier. `quantitySold + quantityHeld <= capacity` is enforced by a CHECK constraint.
+model TicketTier {
+  id                String         @id @default(uuid())
+  eventId           String
+  event             Event          @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  name              String
+  /// Perks shown to buyers.
+  description       String?
+  type              TierType       @default(REGULAR)
+  priceKobo         Int
+  /// Units for sale. A TABLE unit seats `seatsPerUnit` people.
+  capacity          Int
+  quantitySold      Int            @default(0)
+  /// Units in active 15-minute checkout holds.
+  quantityHeld      Int            @default(0)
+  seatsPerUnit      Int            @default(1)
+  /// GROUP_BUNDLE: "buy `bundleBuyQty`, pay for `bundlePayQty`".
+  bundleBuyQty      Int?
+  bundlePayQty      Int?
+  minPerOrder       Int            @default(1)
+  maxPerOrder       Int            @default(10)
+  salesStartAt      DateTime?
+  salesEndAt        DateTime?
+  visibility        TierVisibility @default(PUBLIC)
+  /// SHA-256 of the unlock code for CODE_UNLOCK tiers.
+  unlockCodeHash    String?
+  /// Loyalty early access: members of this loyalty tier (or a higher one) may buy
+  /// `earlyAccessHours` before `salesStartAt`.
+  earlyAccessTierId String?
+  earlyAccessTier   LoyaltyTier?   @relation(fields: [earlyAccessTierId], references: [id], onDelete: SetNull)
+  earlyAccessHours  Int?
+  sortOrder         Int            @default(0)
+  isActive          Boolean        @default(true)
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  orderItems      OrderItem[]
+  tickets         Ticket[]
+  reservations    Reservation[]
+  promoCodes      PromoCode[]
+  waitlistEntries WaitlistEntry[]
+
+  @@index([eventId, sortOrder])
+}
+
+/// 15-minute inventory hold created when checkout starts.
+model Reservation {
+  id        String            @id @default(uuid())
+  tierId    String
+  tier      TicketTier        @relation(fields: [tierId], references: [id])
+  orderId   String
+  order     Order             @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  quantity  Int
+  status    ReservationStatus @default(ACTIVE)
+  expiresAt DateTime
+  createdAt DateTime          @default(now())
+  updatedAt DateTime          @updatedAt
+
+  @@index([status, expiresAt])
+  @@index([orderId])
+}
+
+model Order {
+  id                 String         @id @default(uuid())
+  /// Server-generated reference, also used as the payment reference.
+  reference          String         @unique
+  idempotencyKey     String?        @unique
+  eventId            String
+  event              Event          @relation(fields: [eventId], references: [id])
+  contactId          String
+  contact            Contact        @relation(fields: [contactId], references: [id])
+  buyerName          String
+  buyerPhone         String
+  buyerEmail         String?
+  status             OrderStatus    @default(PENDING)
+  currency           String         @default("NGN")
+  subtotalKobo       Int
+  /// Everything taken off: bundle + promo + member discount.
+  discountKobo       Int            @default(0)
+  /// The loyalty part of `discountKobo` (it never stacks with a promo code).
+  memberDiscountKobo Int            @default(0)
+  /// Processing fee added to the buyer's total (0 when the host absorbs it).
+  feeKobo            Int            @default(0)
+  /// The amount the buyer is charged. Always calculated on the server.
+  totalKobo          Int
+  /// Actual processor fee reported by Paystack.
+  processorFeeKobo   Int?
+  feeBearer          FeeBearer
+  promoCodeId        String?
+  promoCode          PromoCode?     @relation(fields: [promoCodeId], references: [id])
+  referralCodeId     String?
+  referralCode       ReferralCode?  @relation(fields: [referralCodeId], references: [id])
+  isComp             Boolean        @default(false)
+  compIssuedById     String?
+  compReason         String?
+  ageConfirmedAt     DateTime?
+  /// Friends the buyer assigned tickets to at checkout: [{ "name": "...", "phone": "+234..." }].
+  /// The buyer holds the first ticket; each guest gets the next one with their own QR.
+  guests             Json           @default("[]")
+  utmSource          String?
+  utmMedium          String?
+  utmCampaign        String?
+  trafficSource      TrafficSource?
+  ip                 String?
+  /// SHA-256 of the buyer's device cookie (referral-fraud signal).
+  deviceHash         String?
+  /// End of the 15-minute hold.
+  expiresAt          DateTime?
+  paidAt             DateTime?
+  flaggedAt          DateTime?
+  flaggedReason      String?
+  cancelledAt        DateTime?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  items               OrderItem[]
+  tickets             Ticket[]
+  payments            Payment[]
+  reservations        Reservation[]
+  refunds             Refund[]
+  promoRedemption     PromoRedemption?
+  referralAttribution ReferralAttribution?
+
+  @@index([eventId, status])
+  @@index([contactId])
+  @@index([buyerPhone])
+  @@index([buyerEmail])
+  @@index([status, expiresAt])
+  @@index([createdAt])
+  @@index([referralCodeId])
+  @@index([promoCodeId])
+}
+
+model OrderItem {
+  id                 String     @id @default(uuid())
+  orderId            String
+  order              Order      @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  tierId             String
+  tier               TicketTier @relation(fields: [tierId], references: [id])
+  quantity           Int
+  unitPriceKobo      Int
+  /// unitPriceKobo × quantity
+  subtotalKobo       Int
+  bundleDiscountKobo Int        @default(0)
+  promoDiscountKobo  Int        @default(0)
+  memberDiscountKobo Int        @default(0)
+  totalKobo          Int
+  createdAt          DateTime   @default(now())
+  updatedAt          DateTime   @updatedAt
+
+  tickets Ticket[]
+
+  @@index([orderId])
+}
+
+/// One admission. The QR holds a signed token of (ticketId, eventId, tokenVersion);
+/// nothing about the ticket is stored in the QR and the database is the source of truth.
+model Ticket {
+  id              String       @id @default(uuid())
+  /// Short human-readable code for manual search and the public /verify page.
+  code            String       @unique
+  orderId         String
+  order           Order        @relation(fields: [orderId], references: [id])
+  orderItemId     String
+  orderItem       OrderItem    @relation(fields: [orderItemId], references: [id])
+  eventId         String
+  event           Event        @relation(fields: [eventId], references: [id])
+  tierId          String
+  tier            TicketTier   @relation(fields: [tierId], references: [id])
+  holderContactId String?
+  holderContact   Contact?     @relation(fields: [holderContactId], references: [id])
+  holderName      String
+  holderPhone     String?
+  holderEmail     String?
+  status          TicketStatus @default(VALID)
+  /// Bumped on transfer / reissue: every previously issued QR stops working.
+  tokenVersion    Int          @default(1)
+  isComp          Boolean      @default(false)
+  checkedInAt     DateTime?
+  checkedInById   String?
+  checkedInBy     User?        @relation("TicketCheckedInBy", fields: [checkedInById], references: [id])
+  checkedInDevice String?
+  voidedAt        DateTime?
+  voidReason      String?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  checkIns  CheckIn[]
+  transfers TicketTransfer[]
+
+  @@index([eventId, status])
+  @@index([orderId])
+  @@index([holderPhone])
+  @@index([holderContactId])
+}
+
+/// History of ticket transfers (append-only).
+model TicketTransfer {
+  id                   String   @id @default(uuid())
+  ticketId             String
+  ticket               Ticket   @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  fromName             String
+  fromPhone            String?
+  toName               String
+  toPhone              String
+  toContactId          String?
+  initiatedByContactId String?
+  previousTokenVersion Int
+  createdAt            DateTime @default(now())
+
+  @@index([ticketId])
+}
+
+/// Every scan at the door, valid or not (append-only).
+model CheckIn {
+  id           String        @id @default(uuid())
+  eventId      String
+  event        Event         @relation(fields: [eventId], references: [id])
+  ticketId     String?
+  ticket       Ticket?       @relation(fields: [ticketId], references: [id])
+  staffUserId  String
+  staffUser    User          @relation(fields: [staffUserId], references: [id])
+  deviceId     String?
+  result       CheckInResult
+  offline      Boolean       @default(false)
+  /// Device clock at scan time (offline scans are synced later).
+  scannedAt    DateTime
+  /// Id the scanner gave an offline scan, so a retried sync never logs (or applies) it twice.
+  clientScanId String?
+  createdAt    DateTime      @default(now())
+
+  @@unique([deviceId, clientScanId])
+  @@index([eventId, createdAt])
+  @@index([ticketId])
+}
+
+// ─────────────────────── Payments ───────────────────────
+
+model Payment {
+  id                    String          @id @default(uuid())
+  orderId               String
+  order                 Order           @relation(fields: [orderId], references: [id])
+  provider              PaymentProvider @default(PAYSTACK)
+  /// Server-generated and bound to exactly one order (replay defence).
+  reference             String          @unique
+  providerTransactionId String?
+  status                PaymentStatus   @default(INITIALIZED)
+  /// Paystack's hosted checkout page for this payment (returned again for a repeated checkout request).
+  authorizationUrl      String?
+  /// What we expect to be paid (from the order).
+  amountKobo            Int
+  /// What the provider says was paid (verify-transaction response).
+  paidAmountKobo        Int?
+  currency              String          @default("NGN")
+  channel               String?
+  /// Paystack authorization signature: same card across referrals = fraud signal.
+  cardFingerprint       String?
+  paidAt                DateTime?
+  verifiedAt            DateTime?
+  /// Sanitised provider response (no full card data is ever received).
+  rawVerifyPayload      Json?
+  /// Owner-only manual override (2FA + reason + audit log + host alert).
+  overrideById          String?
+  overrideReason        String?
+  createdAt             DateTime        @default(now())
+  updatedAt             DateTime        @updatedAt
+
+  refunds Refund[]
+
+  @@unique([provider, providerTransactionId])
+  @@index([orderId])
+  @@index([cardFingerprint])
+}
+
+model Refund {
+  id               String       @id @default(uuid())
+  orderId          String
+  order            Order        @relation(fields: [orderId], references: [id])
+  paymentId        String?
+  payment          Payment?     @relation(fields: [paymentId], references: [id])
+  amountKobo       Int
+  status           RefundStatus @default(PENDING)
+  providerRefundId String?      @unique
+  reason           String
+  initiatedById    String?
+  processedAt      DateTime?
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  @@index([orderId])
+}
+
+/// Incoming webhooks. (provider, eventKey) is unique, so each event is processed at most once.
+model WebhookEvent {
+  id             String        @id @default(uuid())
+  provider       String
+  eventKey       String
+  eventType      String
+  signatureValid Boolean
+  status         WebhookStatus @default(RECEIVED)
+  payload        Json
+  error          String?
+  ip             String?
+  receivedAt     DateTime      @default(now())
+  processedAt    DateTime?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  @@unique([provider, eventKey])
+  @@index([receivedAt])
+}
+
+// ─────────────────────── Promo codes & referrals ───────────────────────
+
+model PromoCode {
+  id              String       @id @default(uuid())
+  /// Stored upper-case.
+  code            String       @unique
+  description     String?
+  /// Null = valid for every event.
+  eventId         String?
+  event           Event?       @relation(fields: [eventId], references: [id])
+  discountType    DiscountType
+  /// 1–100 when discountType = PERCENT.
+  percentOff      Int?
+  amountOffKobo   Int?
+  /// Empty = applies to every tier.
+  tiers           TicketTier[]
+  maxUses         Int?
+  maxUsesPerBuyer Int?         @default(1)
+  usedCount       Int          @default(0)
+  startsAt        DateTime?
+  expiresAt       DateTime?
+  promoterId      String?
+  promoter        Promoter?    @relation(fields: [promoterId], references: [id])
+  isActive        Boolean      @default(true)
+  createdById     String?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  redemptions PromoRedemption[]
+  orders      Order[]
+
+  @@index([eventId])
+  @@index([promoterId])
+}
+
+model PromoRedemption {
+  id           String    @id @default(uuid())
+  promoCodeId  String
+  promoCode    PromoCode @relation(fields: [promoCodeId], references: [id])
+  orderId      String    @unique
+  order        Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  contactId    String?
+  contact      Contact?  @relation(fields: [contactId], references: [id])
+  discountKobo Int
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([promoCodeId, contactId])
+}
+
+model Promoter {
+  id            String   @id @default(uuid())
+  userId        String   @unique
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  displayName   String
+  /// Commission in basis points (500 = 5%) of revenue they bring in. Null = no commission.
+  commissionBps Int?
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  promoCodes    PromoCode[]
+  referralCodes ReferralCode[]
+  rewards       ReferralReward[]
+}
+
+/// A referral link code (`?ref=CODE`). It only identifies the referrer; it can't change prices.
+model ReferralCode {
+  id               String            @id @default(uuid())
+  code             String            @unique
+  ownerType        ReferralOwnerType
+  contactId        String?
+  contact          Contact?          @relation(fields: [contactId], references: [id])
+  promoterId       String?
+  promoter         Promoter?         @relation(fields: [promoterId], references: [id])
+  /// "contact:<id>" or "promoter:<id>" on an owner's one site-wide code, so two payments landing
+  /// at the same moment can't create two codes for the same person.
+  ownerKey         String?           @unique
+  /// Null = valid for every event.
+  eventId          String?
+  event            Event?            @relation(fields: [eventId], references: [id])
+  clicks           Int               @default(0)
+  isActive         Boolean           @default(true)
+  /// Public leaderboard: off until the owner opts in, shown under `leaderboardName`.
+  leaderboardOptIn Boolean           @default(false)
+  leaderboardName  String?
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+
+  attributions ReferralAttribution[]
+  rewards      ReferralReward[]
+  orders       Order[]
+
+  @@index([contactId])
+  @@index([promoterId])
+}
+
+/// Links a paid order to the referral code that brought it in (last click wins).
+/// Rewards only count once the referred guest has CHECKED IN.
+model ReferralAttribution {
+  id             String                    @id @default(uuid())
+  referralCodeId String
+  referralCode   ReferralCode              @relation(fields: [referralCodeId], references: [id])
+  orderId        String                    @unique
+  order          Order                     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  eventId        String
+  event          Event                     @relation(fields: [eventId], references: [id])
+  status         ReferralAttributionStatus @default(PENDING)
+  flaggedReason  String?
+  confirmedAt    DateTime?
+  createdAt      DateTime                  @default(now())
+  updatedAt      DateTime                  @updatedAt
+
+  @@index([referralCodeId, status])
+  @@index([eventId, status])
+}
+
+model ReferralReward {
+  id              String       @id @default(uuid())
+  referralCodeId  String
+  referralCode    ReferralCode @relation(fields: [referralCodeId], references: [id])
+  eventId         String
+  event           Event        @relation(fields: [eventId], references: [id])
+  contactId       String?
+  contact         Contact?     @relation(fields: [contactId], references: [id])
+  promoterId      String?
+  promoter        Promoter?    @relation(fields: [promoterId], references: [id])
+  type            RewardType
+  amountKobo      Int?
+  points          Int?
+  qualifyingCount Int
+  status          RewardStatus @default(PENDING_REVIEW)
+  reviewedById    String?
+  reviewedAt      DateTime?
+  notes           String?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  @@unique([referralCodeId, eventId, type])
+}
+
+model WaitlistEntry {
+  id         String         @id @default(uuid())
+  eventId    String
+  event      Event          @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  contactId  String
+  contact    Contact        @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  tierId     String?
+  tier       TicketTier?    @relation(fields: [tierId], references: [id])
+  status     WaitlistStatus @default(WAITING)
+  notifiedAt DateTime?
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
+
+  @@unique([eventId, contactId])
+  @@index([eventId, status])
+}
+
+// ─────────────────────── Gallery & recognition ───────────────────────
+
+model GalleryAlbum {
+  id          String    @id @default(uuid())
+  eventId     String    @unique
+  event       Event     @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  title       String
+  isPublished Boolean   @default(false)
+  publishedAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  photos Photo[]
+}
+
+model Photo {
+  id           String       @id @default(uuid())
+  albumId      String
+  album        GalleryAlbum @relation(fields: [albumId], references: [id], onDelete: Cascade)
+  /// Cloudinary public id.
+  publicId     String
+  url          String
+  width        Int?
+  height       Int?
+  alt          String?
+  /// Hidden photos disappear from the site at once; a job then makes the file itself private.
+  isHidden     Boolean      @default(false)
+  hiddenReason String?
+  sortOrder    Int          @default(0)
+  uploadedById String?
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  tags            PhotoTag[]
+  removalRequests PhotoRemovalRequest[]
+
+  @@unique([albumId, publicId])
+  @@index([albumId, isHidden, sortOrder])
+}
+
+model PhotoTag {
+  id         String         @id @default(uuid())
+  photoId    String
+  photo      Photo          @relation(fields: [photoId], references: [id], onDelete: Cascade)
+  contactId  String
+  contact    Contact        @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  source     PhotoTagSource
+  notifiedAt DateTime?
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
+
+  @@unique([photoId, contactId])
+  @@index([contactId])
+}
+
+model PhotoRemovalRequest {
+  id           String        @id @default(uuid())
+  photoId      String
+  photo        Photo         @relation(fields: [photoId], references: [id], onDelete: Cascade)
+  contactId    String?
+  contact      Contact?      @relation(fields: [contactId], references: [id])
+  reason       String?
+  status       RequestStatus @default(PENDING)
+  resolvedById String?
+  resolvedAt   DateTime?
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  @@index([status, createdAt])
+  @@index([photoId])
+}
+
+model Testimonial {
+  id           String            @id @default(uuid())
+  eventId      String
+  event        Event             @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  contactId    String?
+  contact      Contact?          @relation(fields: [contactId], references: [id])
+  /// 1–5
+  rating       Int
+  comment      String?
+  displayName  String?
+  /// The guest agreed that SNS may show this on the website. Without it, it can't be approved.
+  allowPublic  Boolean           @default(false)
+  status       TestimonialStatus @default(PENDING)
+  approvedById String?
+  approvedAt   DateTime?
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+
+  @@unique([eventId, contactId])
+  @@index([status])
+}
+
+// ─────────────────────── Loyalty ───────────────────────
+
+/// e.g. Sugar → Secret Keeper → Inner Circle.
+model LoyaltyTier {
+  id               String   @id @default(uuid())
+  name             String
+  slug             String   @unique
+  minPoints        Int
+  perks            String[] @default([])
+  /// Member discount in basis points (1000 = 10%).
+  discountBps      Int?
+  earlyAccessHours Int?
+  priorityEntry    Boolean  @default(false)
+  sortOrder        Int      @default(0)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  accounts         LoyaltyAccount[]
+  earlyAccessTiers TicketTier[]
+
+  @@index([minPoints])
+}
+
+model LoyaltyAccount {
+  id             String       @id @default(uuid())
+  contactId      String       @unique
+  contact        Contact      @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  tierId         String?
+  tier           LoyaltyTier? @relation(fields: [tierId], references: [id])
+  pointsBalance  Int          @default(0)
+  lifetimePoints Int          @default(0)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  transactions PointsTransaction[]
+}
+
+/// Points ledger (append-only). idempotencyKey stops double-awarding.
+model PointsTransaction {
+  id             String         @id @default(uuid())
+  accountId      String
+  account        LoyaltyAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  points         Int
+  reason         PointsReason
+  idempotencyKey String         @unique
+  orderId        String?
+  ticketId       String?
+  note           String?
+  createdAt      DateTime       @default(now())
+
+  @@index([accountId, createdAt])
+  @@index([orderId])
+}
+
+// ─────────────────────── Messaging & CRM ───────────────────────
+
+model Segment {
+  id          String   @id @default(uuid())
+  name        String
+  description String?
+  /// Filter definition, e.g. { "attendedMin": 2 }.
+  rules       Json
+  isSystem    Boolean  @default(false)
+  createdById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  broadcasts Broadcast[]
+}
+
+model MessageTemplate {
+  id             String           @id @default(uuid())
+  name           String           @unique
+  channel        MessageChannel
+  category       TemplateCategory
+  subject        String?
+  body           String
+  variables      String[]         @default([])
+  /// WhatsApp Cloud API template name + language (must be approved by Meta).
+  waTemplateName String?
+  waLanguage     String?          @default("en")
+  waApproved     Boolean          @default(false)
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  broadcasts Broadcast[]
+  logs       MessageLog[]
+}
+
+model Broadcast {
+  id          String           @id @default(uuid())
+  name        String
+  segmentId   String?
+  segment     Segment?         @relation(fields: [segmentId], references: [id])
+  templateId  String
+  template    MessageTemplate  @relation(fields: [templateId], references: [id])
+  channels    MessageChannel[]
+  status      BroadcastStatus  @default(DRAFT)
+  scheduledAt DateTime?
+  startedAt   DateTime?
+  completedAt DateTime?
+  /// { queued, sent, delivered, read, clicked, failed }
+  stats       Json             @default("{}")
+  /// The party this message is about: fills {{event}}, {{date}} and the default link.
+  eventId     String?
+  event       Event?           @relation(fields: [eventId], references: [id], onDelete: SetNull)
+  /// Path on our own site that {{link}} opens (never another domain).
+  linkPath    String?
+  createdById String?
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+
+  logs MessageLog[]
+
+  @@index([status, scheduledAt])
+}
+
+/// Every outbound WhatsApp / SMS / email. Destination stored hashed + masked (no raw PII).
+model MessageLog {
+  id                String           @id @default(uuid())
+  broadcastId       String?
+  broadcast         Broadcast?       @relation(fields: [broadcastId], references: [id])
+  templateId        String?
+  template          MessageTemplate? @relation(fields: [templateId], references: [id])
+  contactId         String?
+  contact           Contact?         @relation(fields: [contactId], references: [id])
+  channel           MessageChannel
+  purpose           MessagePurpose
+  toHash            String
+  toMasked          String
+  provider          String
+  providerMessageId String?
+  status            MessageStatus    @default(QUEUED)
+  error             String?
+  /// Set just before a broadcast message is handed to the provider, so a retried job can't send it twice.
+  claimedAt         DateTime?
+  sentAt            DateTime?
+  deliveredAt       DateTime?
+  readAt            DateTime?
+  clickedAt         DateTime?
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+
+  /// One message per person, per channel, per broadcast.
+  @@unique([broadcastId, contactId, channel])
+  @@index([broadcastId, status])
+  @@index([providerMessageId])
+  @@index([contactId])
+}
+
+/// "Do this only once" markers for automated messages (reminders, thank-yous, sales milestones...).
+/// The key is claimed before sending, e.g. "reminder-24h:<ticketId>".
+model OnceKey {
+  key       String   @id
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+model PartnerEnquiry {
+  id            String             @id @default(uuid())
+  kind          PartnerEnquiryKind
+  name          String
+  company       String?
+  email         String?
+  phone         String?
+  message       String
+  budget        String?
+  preferredDate DateTime?
+  status        EnquiryStatus      @default(NEW)
+  notes         String?
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
+
+  @@index([status, createdAt])
+}
+
+// ─────────────────────── Analytics, audit, settings ───────────────────────
+
+/// Page views and funnel events (append-only).
+model AnalyticsEvent {
+  id            String             @id @default(uuid())
+  type          AnalyticsEventType
+  eventId       String?
+  event         Event?             @relation(fields: [eventId], references: [id])
+  path          String?
+  /// Random first-party visitor id (not linked to a person).
+  anonId        String?
+  contactId     String?
+  orderId       String?
+  referralCode  String?
+  utmSource     String?
+  utmMedium     String?
+  utmCampaign   String?
+  trafficSource TrafficSource?
+  referrerHost  String?
+  createdAt     DateTime           @default(now())
+
+  @@index([eventId, type, createdAt])
+  @@index([type, createdAt])
+}
+
+/// Who did what, when, from where. Append-only: a database trigger rejects UPDATE/DELETE/TRUNCATE.
+model AuditLog {
+  id             String    @id @default(uuid())
+  actorType      ActorType
+  actorUserId    String?
+  actorContactId String?
+  /// Dotted action name, e.g. "auth.login", "staff.create", "order.refund".
+  action         String
+  entityType     String?
+  entityId       String?
+  before         Json?
+  after          Json?
+  reason         String?
+  ip             String?
+  userAgent      String?
+  deviceId       String?
+  createdAt      DateTime  @default(now())
+
+  @@index([createdAt])
+  @@index([actorUserId, createdAt])
+  @@index([entityType, entityId])
+  @@index([action, createdAt])
+}
+
+/// Structured security events (failed logins, lockouts, token reuse, OTP abuse...). Append-only.
+model SecurityEvent {
+  id        String           @id @default(uuid())
+  type      String
+  severity  SecuritySeverity
+  ip        String?
+  userId    String?
+  contactId String?
+  details   Json             @default("{}")
+  createdAt DateTime         @default(now())
+
+  @@index([type, createdAt])
+  @@index([createdAt])
+}
+
+/// Key/value settings: "brand", "fees", "loyalty", "referral", "messaging"...
+model Setting {
+  key         String   @id
+  value       Json
+  updatedById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
