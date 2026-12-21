@@ -5,3 +5,5 @@ src/generated
 prisma/migrations
 .local-db
 package-lock.json
+# Docs are hand-formatted (wide tables); Prettier checks code and config only.
+*.md

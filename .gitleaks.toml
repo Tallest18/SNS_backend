@@ -1,0 +1,17 @@
+# gitleaks configuration (used automatically by the CI "Secret scanning" job).
+# Default rules apply everywhere. The only exception: test fixtures, which contain deliberately
+# realistic-looking FAKE secrets (they test that the API rejects weak/placeholder configuration).
+# Never put a real secret in these files; real secrets live only in .env (git-ignored)
+# and the hosting platform's secret store.
+title = "SNS gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Backend test fixtures (fake secrets only)"
+paths = [
+  '''^vitest\.config\.ts$''',
+  '''^src/.*\.test\.ts$''',
+  '''^src/test/''',
+]

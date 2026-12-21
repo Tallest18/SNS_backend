@@ -1,0 +1,35 @@
+name: OWASP ZAP baseline
+
+# Section 3A.6: a passive OWASP ZAP baseline scan of the STAGING API (never production). Passive means ZAP only
+# looks at what the API sends back (headers, cookies, leaks); it doesn't attack, so it can't create orders or send
+# messages. Active testing is for the independent pentest. The website is scanned from the SNS__Party repository.
+#
+# Set the repository variable STAGING_API_URL (Settings → Secrets and variables → Actions → Variables), e.g.
+# https://api.staging.sns.ng, with API_DOCS_ENABLED=true on staging so ZAP finds every route.
+# Rules that fail the run are in .zap/rules.tsv; everything else is a warning in the report artifact.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '30 2 * * 1' # Mondays 03:30 Lagos time
+
+permissions:
+  contents: read
+
+jobs:
+  api:
+    name: API
+    if: vars.STAGING_API_URL != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: zaproxy/action-baseline@v0.14.0
+        with:
+          target: ${{ vars.STAGING_API_URL }}/api/docs
+          rules_file_name: .zap/rules.tsv
+          # -a: include alpha passive rules; -I: warnings don't fail the run (only FAIL rules do).
+          cmd_options: '-a -I'
+          allow_issue_writing: false
+          fail_action: true
+          artifact_name: zap-api

@@ -123,7 +123,9 @@ fresh code from the staff member's authenticator app, even if they're already si
 - **Secrets stay secret.** Keys live only in the server's settings (`.env`), never in the code and never in the
   website.
 
-Every one of these is backed by automated tests that try the attack and check it fails.
+Every one of these is backed by automated tests that try the attack and check it fails. The full list of threats,
+defences and the test that proves each one is in [SECURITY.md](SECURITY.md); every judgement call made while
+building the platform, and why, is in [DECISIONS.md](DECISIONS.md).
 
 ## The services it connects to
 
@@ -311,6 +313,21 @@ Never commit `.env`; it is ignored by git.
 
 Once deployed, **Admin → Settings → Connected services** shows which of these are set up (never the keys).
 
+### Automatic checks on GitHub
+
+Every push to `master` and every pull request runs these checks (*Actions* tab); a red cross means something needs
+fixing before it goes live:
+
+| Check | What it does | File |
+|---|---|---|
+| **CI** | Code style, type checks, every automated test (with a real PostgreSQL), a scan of the libraries for known security holes (`npm audit`), and a production build | `.github/workflows/ci.yml` |
+| **Secret scanning** | Looks through every commit for passwords or keys committed by mistake (gitleaks) | `.github/workflows/ci.yml`, `.gitleaks.toml` |
+| **Dependabot** | Opens a pull request each week when a library has an update | `.github/dependabot.yml` |
+| **OWASP ZAP** | Every Monday (or on demand) looks at the staging API for missing security headers, unsafe cookies and leaks. Set the repository variable `STAGING_API_URL` first | `.github/workflows/zap.yml`, `.zap/rules.tsv` |
+
+The website has the same checks in its own repository. The full journey test (buy a ticket in a browser, scan it at
+the door) needs both projects side by side, so it runs on a developer's computer rather than here.
+
 ### Putting it online
 
 Suggested setup: **Render** (or Railway) for the API and the worker, **Neon** or **Supabase** for PostgreSQL,
@@ -334,7 +351,7 @@ Suggested setup: **Render** (or Railway) for the API and the worker, **Neon** or
 6. Test end to end: buy the cheapest ticket with a real card, check it arrives on WhatsApp, scan it twice
    (VALID, then ALREADY USED), refund it.
 
-Updates: push to the main branch and redeploy; the pre-deploy step applies new migrations first. Migrations only
+Updates: push to `master` and redeploy; the pre-deploy step applies new migrations first. Migrations only
 add things, so rolling back to the previous deploy is safe.
 
 ### API at a glance
